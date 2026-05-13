@@ -16,7 +16,7 @@ function h($str) {
     return htmlspecialchars($str, ENT_QUOTES, 'UTF-8');
 }
 
-// ------ Работа с сессией ------
+// Проверка авторизации
 $isLoggedIn = false;
 $userId = null;
 if (isset($_COOKIE[session_name()])) {
@@ -29,7 +29,7 @@ if (isset($_COOKIE[session_name()])) {
 
 $errors = [];
 
-// ------ ОБРАБОТКА POST (отправка формы) ------
+// ---------- ОБРАБОТКА POST (отправка формы) ----------
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $fio = trim($_POST['fio'] ?? '');
     $phone = trim($_POST['phone'] ?? '');
@@ -40,7 +40,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $biography = trim($_POST['biography'] ?? '');
     $contract = isset($_POST['contract']) ? 1 : 0;
 
-    // Валидация (регулярные выражения)
+    // Валидация
     if (empty($fio)) {
         $errors['fio'] = 'Заполните ФИО.';
     } elseif (strlen($fio) > 150) {
@@ -109,7 +109,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     setcookie('value_biography', $biography, $oneYear, '/');
     setcookie('value_contract', $contract, $oneYear, '/');
 
-    // Если есть ошибки – сохраняем их в Cookies и редиректим
     if (!empty($errors)) {
         foreach (array_keys($errors) as $field) {
             setcookie("error_$field", '1', 0, '/');
@@ -118,13 +117,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit;
     }
 
-    // --- Сохранение в БД (или обновление) ---
+    // --- Сохранение в БД или обновление ---
     try {
         $pdo = new PDO("mysql:host=localhost;dbname=$dbname;charset=utf8", $user, $pass);
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 
         if ($isLoggedIn) {
-            // Авторизованный пользователь: обновляем его запись
+            // Обновление существующей заявки
             $stmt = $pdo->prepare("
                 UPDATE applications_lab5 
                 SET fio = :fio, phone = :phone, email = :email, birth_date = :birth_date,
@@ -142,23 +141,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ':contract' => $contract,
                 ':user_id' => $userId
             ]);
-            $applicationId = $pdo->query("SELECT id FROM applications_lab5 WHERE user_id = $userId")->fetchColumn();
-
-            // Обновляем языки: удаляем старые и вставляем новые
-            $pdo->prepare("DELETE FROM application_languages_lab5 WHERE application_id = ?")->execute([$applicationId]);
+            $appId = $pdo->query("SELECT id FROM applications_lab5 WHERE user_id = $userId")->fetchColumn();
+            // Удаляем старые языки
+            $pdo->prepare("DELETE FROM application_languages_lab5 WHERE application_id = ?")->execute([$appId]);
         } else {
-            // Неавторизованный: создаём пользователя и новую заявку
             // Генерация логина и пароля
-            $login = 'user_' . bin2hex(random_bytes(5));   // например "user_a1b2c3d4e5"
-            $plainPassword = substr(bin2hex(random_bytes(5)), 0, 10); // 10 символов
+            $login = 'user_' . bin2hex(random_bytes(5));
+            $plainPassword = substr(bin2hex(random_bytes(5)), 0, 10);
             $passwordHash = password_hash($plainPassword, PASSWORD_DEFAULT);
 
-            // Вставляем пользователя
+            // Создаём пользователя
             $stmtUser = $pdo->prepare("INSERT INTO users_lab5 (login, password_hash) VALUES (?, ?)");
             $stmtUser->execute([$login, $passwordHash]);
             $userId = $pdo->lastInsertId();
 
-            // Вставляем заявку
+            // Создаём заявку
             $stmt = $pdo->prepare("
                 INSERT INTO applications_lab5 (user_id, fio, phone, email, birth_date, gender, biography, contract_accepted)
                 VALUES (:user_id, :fio, :phone, :email, :birth_date, :gender, :biography, :contract)
@@ -173,23 +170,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ':biography' => $biography,
                 ':contract' => $contract
             ]);
-            $applicationId = $pdo->lastInsertId();
+            $appId = $pdo->lastInsertId();
 
-            // Сохраняем логин и пароль в cookies для однократного отображения
+            // Сохраняем логин и пароль в cookies на 30 секунд для однократного отображения
             setcookie('generated_login', $login, time() + 30, '/');
             setcookie('generated_pass', $plainPassword, time() + 30, '/');
         }
 
-        // Вставка языков
+        // Вставляем выбранные языки
         $stmtLang = $pdo->prepare("
             INSERT INTO application_languages_lab5 (application_id, language_id)
             VALUES (:app_id, (SELECT id FROM programming_languages_lab5 WHERE name = :lang_name))
         ");
         foreach ($languages as $lang) {
-            $stmtLang->execute([':app_id' => $applicationId, ':lang_name' => $lang]);
+            $stmtLang->execute([':app_id' => $appId, ':lang_name' => $lang]);
         }
 
-        // Успех: устанавливаем cookie и удаляем error cookies
+        // Успех
         setcookie('save', '1', time() + 30, '/');
         $errorFields = ['fio', 'phone', 'email', 'birth_date', 'gender', 'languages', 'biography', 'contract'];
         foreach ($errorFields as $field) {
@@ -204,27 +201,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// ------ ОБРАБОТКА GET (показ формы) ------
+// ---------- ОБРАБОТКА GET (показ формы) ----------
 $messages = [];
 $fieldErrors = [];
 $fieldValues = [];
 
-// Читаем cookie успешного сохранения
+// Сообщение об успешном сохранении
 if (isset($_COOKIE['save'])) {
     $messages[] = 'Данные успешно сохранены!';
     setcookie('save', '', time() - 3600, '/');
 
-    // Если есть сгенерированные логин/пароль – показываем их
     if (isset($_COOKIE['generated_login']) && isset($_COOKIE['generated_pass'])) {
-        $login = strip_tags($_COOKIE['generated_login']);
-        $pass = strip_tags($_COOKIE['generated_pass']);
+        $login = h($_COOKIE['generated_login']);
+        $pass = h($_COOKIE['generated_pass']);
         $messages[] = "Вы можете войти для изменения данных с логином <strong>$login</strong> и паролем <strong>$pass</strong>.";
         setcookie('generated_login', '', time() - 3600, '/');
         setcookie('generated_pass', '', time() - 3600, '/');
     }
 }
 
-// Читаем cookie ошибок и удаляем их
+// Читаем cookies ошибок
 $errorFields = ['fio', 'phone', 'email', 'birth_date', 'gender', 'languages', 'biography', 'contract'];
 foreach ($errorFields as $field) {
     if (isset($_COOKIE["error_$field"])) {
@@ -237,7 +233,7 @@ if (isset($_COOKIE['error_db'])) {
     setcookie('error_db', '', time() - 3600, '/');
 }
 
-// Если пользователь авторизован – загружаем его данные из БД
+// Загрузка данных для отображения в форме
 if ($isLoggedIn) {
     try {
         $pdo = new PDO("mysql:host=localhost;dbname=$dbname;charset=utf8", $user, $pass);
@@ -256,22 +252,21 @@ if ($isLoggedIn) {
             $fieldValues['biography'] = $data['biography'];
             $fieldValues['contract'] = $data['contract_accepted'];
 
-            // Загружаем языки
+            // Языки
             $stmtLang = $pdo->prepare("
                 SELECT pl.name FROM application_languages_lab5 al
                 JOIN programming_languages_lab5 pl ON al.language_id = pl.id
                 WHERE al.application_id = (SELECT id FROM applications_lab5 WHERE user_id = ?)
             ");
             $stmtLang->execute([$userId]);
-            $languages = $stmtLang->fetchAll(PDO::FETCH_COLUMN);
-            $fieldValues['languages'] = $languages;
+            $fieldValues['languages'] = $stmtLang->fetchAll(PDO::FETCH_COLUMN);
         }
         $messages[] = "Вы вошли как " . h($_SESSION['login']);
     } catch (PDOException $e) {
-        // Не удалось загрузить – используем cookie
+        // Не загрузилось – используем cookies
     }
 } else {
-    // Неавторизованный: читаем сохранённые значения из cookies
+    // Неавторизованный: читаем из cookies
     $valueFields = ['fio', 'phone', 'email', 'birth_date', 'gender', 'biography', 'contract'];
     foreach ($valueFields as $field) {
         $fieldValues[$field] = $_COOKIE["value_$field"] ?? '';
@@ -297,21 +292,20 @@ if ($isLoggedIn) {
     <h1>Форма для регистрации</h1>
 
     <?php if (!empty($messages)): ?>
-        <div class="success"><?= h(implode('<br>', $messages)) ?></div>
+        <div class="success">
+            <?php foreach ($messages as $msg): ?>
+                <?= $msg ?><br>
+            <?php endforeach; ?>
+        </div>
     <?php endif; ?>
 
     <?php if ($isLoggedIn): ?>
-        <div style="text-align: right; margin-bottom: 15px;">
-            <a href="logout.php">Выйти</a>
-        </div>
+        <div style="text-align: right; margin-bottom: 15px;"><a href="logout.php">Выйти</a></div>
     <?php else: ?>
-        <div style="text-align: right; margin-bottom: 15px;">
-            <a href="login.php">Вход для редактирования</a>
-        </div>
+        <div style="text-align: right; margin-bottom: 15px;"><a href="login.php">Вход для редактирования</a></div>
     <?php endif; ?>
 
     <form method="POST" action="">
-        <!-- Поля формы, такие же как в lab4, с проверкой fieldErrors и подстановкой fieldValues -->
         <div class="field">
             <label for="fio">ФИО *</label>
             <input type="text" id="fio" name="fio"
